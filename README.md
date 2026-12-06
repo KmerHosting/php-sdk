@@ -34,7 +34,7 @@ try {
 }
 
 // Tune or disable: the 6th argument is the total number of attempts (1 disables retries).
-$client = new Client(null, 'https://api.kmerhosting.com', 30, null, 'https://domain.kmerhosting.com', 5);
+$client = new Client(null, 'https://api.kmerhosting.com', 30, null, 'https://api.kmerhosting.com', 5);
 ```
 
 Use this package only from trusted server-side PHP code.

@@ -22,7 +22,7 @@ final class Client
      * @param int $maxAttempts Total tries for 429/502/503/504 responses (1 disables retries).
      * @param callable|null $sleep Receives the wait in seconds (float); defaults to usleep.
      */
-    public function __construct(?string $apiKey = null, string $baseUrl = 'https://api.kmerhosting.com', private readonly int $timeout = 30, ?callable $transport = null, string $domainSearchUrl = 'https://domain.kmerhosting.com', int $maxAttempts = 3, ?callable $sleep = null, private readonly float $retryBaseDelay = 0.5, private readonly float $retryMaxDelay = 60.0)
+    public function __construct(?string $apiKey = null, string $baseUrl = 'https://api.kmerhosting.com', private readonly int $timeout = 30, ?callable $transport = null, string $domainSearchUrl = 'https://api.kmerhosting.com', int $maxAttempts = 3, ?callable $sleep = null, private readonly float $retryBaseDelay = 0.5, private readonly float $retryMaxDelay = 60.0)
     {
         $this->maxAttempts = max(1, $maxAttempts);
         $this->sleep = $sleep ?? static function (float $seconds): void {
@@ -325,7 +325,7 @@ final class DomainsResource extends Resource
     }
 
     /**
-     * Check availability and price of 1 to 20 domains. Public endpoint on domain.kmerhosting.com:
+     * Check availability and price of 1 to 20 domains. Public endpoint on api.kmerhosting.com:
      * no API key is sent; limited to 20 requests per IP per minute (a bulk search counts once).
      * @param string|list<string> $domains
      * @return array<string, mixed> ['results' => [...]]
