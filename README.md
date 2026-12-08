@@ -42,4 +42,6 @@ Use this package only from trusted server-side PHP code.
 Source: https://github.com/KmerHosting/php-sdk
 API documentation: https://api.kmerhosting.com/docs
 
-License: Apache-2.0.
+## License
+
+The KmerHosting PHP SDK is free software under the [Apache License 2.0](https://github.com/KmerHosting/php-sdk/blob/main/LICENSE).
