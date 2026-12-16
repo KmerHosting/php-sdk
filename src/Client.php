@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace KmerHosting;
 
+use InvalidArgumentException;
 use JsonException;
 use RuntimeException;
 
@@ -72,6 +73,97 @@ final class Client
         return new KvmResource($this);
     }
 
+    public function billing(): BillingResource
+    {
+        return new BillingResource($this);
+    }
+
+    /**
+     * Runs any operation of the API by its name or `operationId`. For a GET, members of `$body` go
+     * to the query. A change gets an idempotency key unless you pass your own. The full list of
+     * operations is in the API reference: https://api.kmerhosting.com/docs
+     *
+     * @param array<string, string|int> $params Path parameters.
+     * @param array<string, mixed> $query
+     * @param array<string, mixed>|null $body
+     * @return array<string, mixed>
+     */
+    public function call(string $operation, array $params = [], array $query = [], ?array $body = null, ?string $idempotencyKey = null): array
+    {
+        return $this->decode($this->callRaw($operation, $params, $query, $body, $idempotencyKey)->body);
+    }
+
+    /**
+     * Like call(), but returns the answer as it came, for files such as invoice PDFs.
+     *
+     * @param array<string, string|int> $params
+     * @param array<string, mixed> $query
+     * @param array<string, mixed>|null $body
+     */
+    public function callRaw(string $operation, array $params = [], array $query = [], ?array $body = null, ?string $idempotencyKey = null): RawResponse
+    {
+        $request = self::buildRequest($operation, $params, $query, $body);
+        $key = $request['write'] ? ($idempotencyKey ?: $this->idempotencyKey()) : null;
+        return $this->send($request['method'], $request['path'], $request['body'], $key, null, !$request['public']);
+    }
+
+    /**
+     * The request of an operation. A missing path parameter or required field throws
+     * InvalidArgumentException before anything is sent.
+     *
+     * @param array<string, string|int> $params
+     * @param array<string, mixed> $query
+     * @param array<string, mixed>|null $body
+     * @return array{method: string, path: string, body: array<string, mixed>|null, write: bool, public: bool}
+     */
+    public static function buildRequest(string $operation, array $params = [], array $query = [], ?array $body = null): array
+    {
+        $op = Operations::find($operation);
+        if ($op === null) {
+            throw new InvalidArgumentException("Unknown KmerHosting operation: {$operation}.");
+        }
+        $path = $op->path;
+        foreach ($op->params as $param) {
+            $value = $params[$param] ?? null;
+            if ($value === null || (string) $value === '') {
+                throw new InvalidArgumentException("{$op->name}: the path parameter {$param} is missing.");
+            }
+            $path = str_replace('{' . $param . '}', rawurlencode((string) $value), $path);
+        }
+        $get = $op->method === 'GET' || $op->method === 'HEAD';
+        if ($get) {
+            $query = array_merge($query, $body ?? []);
+            $body = null;
+        } else {
+            $body ??= [];
+        }
+        $holder = $get ? $query : $body;
+        foreach ($op->fields as $field) {
+            if ($field['required'] && !isset($holder[$field['name']])) {
+                throw new InvalidArgumentException("{$op->name}: the field {$field['name']} is required.");
+            }
+        }
+        foreach ($op->query as $field) {
+            if ($field['required'] && !isset($query[$field['name']])) {
+                throw new InvalidArgumentException("{$op->name}: the query member {$field['name']} is required.");
+            }
+        }
+        $pairs = [];
+        foreach ($query as $name => $value) {
+            foreach (is_array($value) && array_is_list($value) ? $value : [$value] as $item) {
+                if ($item === null) {
+                    continue;
+                }
+                $text = is_bool($item) ? ($item ? 'true' : 'false') : (is_array($item) ? json_encode($item, JSON_THROW_ON_ERROR) : (string) $item);
+                $pairs[] = rawurlencode((string) $name) . '=' . rawurlencode($text);
+            }
+        }
+        if ($pairs !== []) {
+            $path .= '?' . implode('&', $pairs);
+        }
+        return ['method' => $op->method, 'path' => $path, 'body' => $body, 'write' => $op->write, 'public' => $op->public];
+    }
+
     /** @return array<string, mixed> */
     public function get(string $path): array
     {
@@ -97,6 +189,12 @@ final class Client
     /** @param array<string, mixed>|null $body @return array<string, mixed> */
     private function request(string $method, string $path, ?array $body = null, ?string $idempotencyKey = null, ?string $baseUrl = null, bool $authenticated = true): array
     {
+        return $this->decode($this->send($method, $path, $body, $idempotencyKey, $baseUrl, $authenticated)->body);
+    }
+
+    /** @param array<string, mixed>|null $body */
+    private function send(string $method, string $path, ?array $body = null, ?string $idempotencyKey = null, ?string $baseUrl = null, bool $authenticated = true): RawResponse
+    {
         $headers = ['Accept: application/json'];
         if ($authenticated) {
             $headers[] = "Authorization: Bearer {$this->apiKey}";
@@ -111,33 +209,34 @@ final class Client
 
         for ($attempt = 1;; $attempt++) {
             // Same headers (including Idempotency-Key) and body on every attempt.
-            [$status, $payload, $responseHeaders] = $this->perform($method, $path, $body, $headers, $idempotencyKey, $baseUrl);
+            [$status, $raw, $responseHeaders] = $this->perform($method, $path, $body, $headers, $idempotencyKey, $baseUrl);
             if ($status >= 200 && $status < 300) {
-                return $payload;
+                return new RawResponse($status, $raw, $responseHeaders);
             }
             if (in_array($status, [429, 502, 503, 504], true) && $attempt < $this->maxAttempts) {
                 ($this->sleep)($this->retryDelay($attempt, $this->retryAfter($responseHeaders)));
                 continue;
             }
-            throw $this->errorFor($status, $payload, $responseHeaders);
+            throw $this->errorFor($status, $this->decode($raw), $responseHeaders);
         }
     }
 
     /**
      * @param array<string, mixed>|null $body
      * @param list<string> $headers
-     * @return array{0: int, 1: array<string, mixed>, 2: array<string, string>}
+     * @return array{0: int, 1: string, 2: array<string, string>}
      */
     private function perform(string $method, string $path, ?array $body, array $headers, ?string $idempotencyKey, ?string $baseUrl): array
     {
         if ($this->transport !== null) {
             $response = ($this->transport)($method, $baseUrl === null ? $path : $baseUrl . $path, $body, $headers, $idempotencyKey);
-            $payload = is_array($response['body'] ?? null) ? $response['body'] : ['data' => $response['body'] ?? null];
+            $responseBody = $response['body'] ?? null;
+            $raw = is_string($responseBody) ? $responseBody : ($responseBody === null ? '' : json_encode($responseBody, JSON_THROW_ON_ERROR));
             $responseHeaders = [];
             foreach ((array) ($response['headers'] ?? []) as $name => $value) {
                 $responseHeaders[strtolower((string) $name)] = (string) $value;
             }
-            return [(int) ($response['status'] ?? 200), $payload, $responseHeaders];
+            return [(int) ($response['status'] ?? 200), $raw, $responseHeaders];
         }
 
         $curl = curl_init(($baseUrl ?? $this->baseUrl) . $path);
@@ -172,7 +271,7 @@ final class Client
         $status = (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
         curl_close($curl);
 
-        return [$status, $this->decode($raw), $responseHeaders];
+        return [$status, (string) $raw, $responseHeaders];
     }
 
     /** @param array<string, string> $headers */
@@ -550,5 +649,78 @@ final class KvmSnapshotsResource extends Resource
     public function rollback(string $serviceId, string $snapshotId, ?string $idempotencyKey = null): array
     {
         return $this->client->mutate('POST', '/v1/kvm/instances/' . $this->id($serviceId) . '/snapshots/rollback', ['snapshotId' => $snapshotId], $idempotencyKey);
+    }
+}
+
+final class BillingResource extends Resource
+{
+    public function orders(): OrdersResource
+    {
+        return new OrdersResource($this->client);
+    }
+
+    public function recharges(): RechargesResource
+    {
+        return new RechargesResource($this->client);
+    }
+}
+
+final class OrdersResource extends Resource
+{
+    /** @return array<string, mixed> Pending orders, each with its payment link, until paid or failed after 14 days. */
+    public function all(): array
+    {
+        return $this->client->call('billing.orders.list');
+    }
+
+    /** @return array<string, mixed> Pays a pending order from the account credit (needs `orders:write`). */
+    public function pay(string $token, ?string $idempotencyKey = null): array
+    {
+        return $this->client->call('billing.orders.pay', [], [], ['token' => $token], $idempotencyKey);
+    }
+}
+
+final class RechargesResource extends Resource
+{
+    /** @return array<string, mixed> Credit recharges, failed ones included. */
+    public function all(): array
+    {
+        return $this->client->call('billing.recharges.list');
+    }
+
+    /**
+     * Starts a recharge (camerpay, paypal, notchpay, camerpay_momo) and returns its payment link.
+     * `$retryOf` lists the failed recharges it replaces.
+     *
+     * @param list<string> $retryOf
+     * @return array<string, mixed>
+     */
+    public function create(float|int|string $amountUsd, string $gateway, array $retryOf = [], ?string $continueUrl = null, ?string $idempotencyKey = null): array
+    {
+        $body = ['amountUsd' => $amountUsd, 'gateway' => $gateway];
+        if ($retryOf !== []) {
+            $body['retryOf'] = array_values($retryOf);
+        }
+        if ($continueUrl !== null) {
+            $body['continueUrl'] = $continueUrl;
+        }
+        return $this->client->call('billing.recharges.create', [], [], $body, $idempotencyKey);
+    }
+
+    /** @return array<string, mixed> */
+    public function status(string $invoiceId): array
+    {
+        return $this->client->call('billing.recharges.status', ['invoiceId' => $invoiceId]);
+    }
+
+    /**
+     * Marks failed recharges abandoned.
+     *
+     * @param list<string> $topupIds
+     * @return array<string, mixed>
+     */
+    public function abandon(array $topupIds, ?string $idempotencyKey = null): array
+    {
+        return $this->client->call('billing.recharges.abandon', [], [], ['topupIds' => array_values($topupIds)], $idempotencyKey);
     }
 }
