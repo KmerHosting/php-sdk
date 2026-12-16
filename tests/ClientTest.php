@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../src/ApiException.php';
 require_once __DIR__ . '/../src/RateLimitException.php';
+require_once __DIR__ . '/../src/RawResponse.php';
+require_once __DIR__ . '/../src/Operation.php';
+require_once __DIR__ . '/../src/Operations.php';
 require_once __DIR__ . '/../src/Client.php';
 
 use KmerHosting\ApiException;
 use KmerHosting\Client;
+use KmerHosting\Operations;
 use KmerHosting\RateLimitException;
 
 $id = '22222222-2222-4222-8222-222222222222';
@@ -62,6 +66,12 @@ $calls = [
     ['kvm.snapshots.create', 'POST', "/v1/kvm/instances/{$id}/snapshots", static fn () => $client->kvm()->snapshots()->create($id, ['name' => 'test', 'description' => 'snapshot'], 'snapshot-create-1'), ['name' => 'test', 'description' => 'snapshot']],
     ['kvm.snapshots.update', 'PATCH', "/v1/kvm/instances/{$id}/snapshots/{$recordId}", static fn () => $client->kvm()->snapshots()->update($id, $recordId, ['name' => 'renamed'], 'snapshot-update-1'), ['name' => 'renamed']],
     ['kvm.snapshots.delete', 'DELETE', "/v1/kvm/instances/{$id}/snapshots/{$recordId}", static fn () => $client->kvm()->snapshots()->delete($id, $recordId, 'snapshot-delete-1'), null],
+    ['billing.orders.all', 'GET', '/v1/billing/orders', static fn () => $client->billing()->orders()->all(), null],
+    ['billing.orders.pay', 'POST', '/v1/billing/orders/pay', static fn () => $client->billing()->orders()->pay('pay-token', 'order-pay-1'), ['token' => 'pay-token']],
+    ['billing.recharges.all', 'GET', '/v1/billing/recharges', static fn () => $client->billing()->recharges()->all(), null],
+    ['billing.recharges.create', 'POST', '/v1/billing/recharges', static fn () => $client->billing()->recharges()->create(10, 'notchpay', [$id]), ['amountUsd' => 10, 'gateway' => 'notchpay', 'retryOf' => [$id]]],
+    ['billing.recharges.status', 'GET', '/v1/billing/recharges/INV-1', static fn () => $client->billing()->recharges()->status('INV-1'), null],
+    ['billing.recharges.abandon', 'POST', '/v1/billing/recharges/abandon', static fn () => $client->billing()->recharges()->abandon([$id]), ['topupIds' => [$id]]],
 ];
 
 foreach ($calls as [$name, $method, $path, $invoke, $expectedBody]) {
@@ -81,8 +91,8 @@ foreach ($calls as [$name, $method, $path, $invoke, $expectedBody]) {
     }
 }
 
-if (count($requests) !== 42) {
-    throw new RuntimeException('Expected 42 SDK operations to be tested');
+if (count($requests) !== 48) {
+    throw new RuntimeException('Expected 48 SDK operations to be tested');
 }
 
 $errorClient = new Client('kh_live_test', 'https://example.test', 30, static fn (): array => [
@@ -170,4 +180,67 @@ if (count($attempts) !== 1) {
     throw new RuntimeException('maxAttempts=1 must disable retries');
 }
 
-echo "PHP SDK contract tests passed (42 operations + domain search)\n";
+// Every operation by name.
+$requests = [];
+$client->call('lxc.instances.read', ['serviceId' => 'a b/c']);
+if ($requests[0]['path'] !== '/v1/lxc/instances/a%20b%2Fc' || $requests[0]['idempotencyKey'] !== null) {
+    throw new RuntimeException('call() path parameters mismatch');
+}
+$client->call('billing.orders.list', [], [], ['status' => 'pending']);
+if ($requests[1]['path'] !== '/v1/billing/orders?status=pending' || $requests[1]['body'] !== null) {
+    throw new RuntimeException('call() must send GET members in the query');
+}
+$client->call('billing.orders.pay', [], [], ['token' => 't']);
+if ($requests[2]['idempotencyKey'] === null) {
+    throw new RuntimeException('call() must add an idempotency key to a change');
+}
+foreach ([
+    ['billing.orders.pay', [], 'the field token is required'],
+    ['lxc.instances.read', [], 'the path parameter serviceId is missing'],
+    ['no.such.operation', [], 'Unknown KmerHosting operation'],
+] as [$operation, $params, $message]) {
+    try {
+        $client->call($operation, $params);
+        throw new RuntimeException("Expected a refusal for {$operation}");
+    } catch (InvalidArgumentException $error) {
+        if (!str_contains($error->getMessage(), $message)) {
+            throw new RuntimeException("Unexpected refusal for {$operation}: {$error->getMessage()}");
+        }
+    }
+}
+if (count($requests) !== 3) {
+    throw new RuntimeException('Refused calls must send nothing');
+}
+
+$fileRequests = [];
+$fileClient = new Client('kh_live_test', 'https://example.test', 30, static function (string $method, string $path, ?array $body, array $headers) use (&$fileRequests): array {
+    $fileRequests[] = $headers;
+    return ['status' => 200, 'headers' => ['Content-Type' => 'application/pdf'], 'body' => '%PDF-1.7'];
+});
+$fileClient->call('health');
+$pdf = $fileClient->callRaw('billing.documents.pdf', ['documentId' => 'INV-1']);
+if (in_array('Authorization: Bearer kh_live_test', $fileRequests[0], true) || !in_array('Authorization: Bearer kh_live_test', $fileRequests[1], true) || $pdf->body !== '%PDF-1.7' || $pdf->contentType() !== 'application/pdf') {
+    throw new RuntimeException('Public operations or raw files mismatch');
+}
+
+// The operation table matches the OpenAPI copy.
+$spec = json_decode((string) file_get_contents(__DIR__ . '/../openapi/openapi.json'), true, 512, JSON_THROW_ON_ERROR);
+$inSpec = [];
+foreach ($spec['paths'] as $path => $methods) {
+    foreach ($methods as $method => $op) {
+        if (in_array($method, ['get', 'post', 'put', 'patch', 'delete'], true)) {
+            $inSpec[] = strtoupper($method) . " {$path} " . ($op['operationId'] ?? '');
+        }
+    }
+}
+$inTable = array_map(static fn ($op): string => "{$op->method} {$op->path} {$op->id}", Operations::all());
+sort($inSpec);
+sort($inTable);
+if ($inSpec !== $inTable) {
+    throw new RuntimeException('The operation table does not match openapi/openapi.json');
+}
+if (!Operations::find('billing.orders.pay')->spendsCredit() || Operations::find('billing.recharges.create')->spendsCredit() || !in_array('billing.orders.list', array_map(static fn ($op) => $op->name, Operations::byTag('billing')), true)) {
+    throw new RuntimeException('Operation lookups mismatch');
+}
+
+echo "PHP SDK contract tests passed (48 typed methods, call(), " . count($inTable) . " operations, domain search)\n";

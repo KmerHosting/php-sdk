@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Every operation of the API (235): `Client::call($name, $params, $query, $body)` and `Client::callRaw()` for files, with `Operations::all()`, `find()`, `byTag()` and `Operation::spendsCredit()`.
+- New `billing()` resource: pending orders (`orders()->all()`, `pay()`) and credit recharges (`recharges()->all()`, `create()` with `retryOf`, `status()`, `abandon()`).
+- OpenAPI copy aligned with the live API; the operation table is generated from it by `scripts/sync-operations.py`.
+
 ## 0.4.0
 
 - Automatic retries for 429, 502, 503 and 504 (3 attempts by default) with exponential backoff and jitter; `Retry-After` is honored.

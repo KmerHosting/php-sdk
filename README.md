@@ -1,47 +1,91 @@
-# kmerhosting/sdk
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/KmerHosting/php-sdk/main/.github/assets/logo-inline-white.png">
+  <img src="https://raw.githubusercontent.com/KmerHosting/php-sdk/main/.github/assets/logo-inline-blue.png" alt="KmerHosting" height="56">
+</picture>
+
+# KmerHosting PHP SDK
+
+**Every operation of the KmerHosting API, from PHP.**
+
+[![CI](https://github.com/KmerHosting/php-sdk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KmerHosting/php-sdk/actions/workflows/ci.yml)
+[![Packagist](https://img.shields.io/packagist/v/kmerhosting/sdk.svg?logo=packagist&logoColor=white)](https://packagist.org/packages/kmerhosting/sdk)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![PHP 8.1+](https://img.shields.io/badge/php-8.1%2B-777bb4.svg?logo=php&logoColor=white)](https://www.php.net)
+
+[API reference](https://api.kmerhosting.com/docs) · [Changelog](CHANGELOG.md)
+
+</div>
+
+---
+
+The official PHP client for the [KmerHosting API](https://api.kmerhosting.com/docs). Everything a
+customer can do in the KmerHosting Dashboard for their own account: account, support, billing,
+credit recharges and pending orders, Domains, Email Hosting, Shared Hosting, LXC and KVM servers,
+the partner, reseller and affiliate programs. Needs only `ext-curl` and `ext-json`.
+
+## Install
 
 ```bash
 composer require kmerhosting/sdk
 ```
 
+## Use
+
+Create an API key in the Dashboard (Settings, API keys) with the scopes you need, then:
+
 ```php
 use KmerHosting\Client;
 
 $client = new Client(); // reads KMERHOSTING_API_KEY
+
 $services = $client->services()->all();
+$orders = $client->billing()->orders()->all();
+$ticket = $client->call('support.tickets.create', body: ['subject' => 'DNS', 'message' => 'Hello']);
+$instance = $client->call('lxc.instances.read', ['serviceId' => '8c1f0d4e-...']);
 ```
 
-Check domain availability and price (public, no API key used, up to 20 domains, 20 searches per minute per IP):
+- **Typed methods:** `account()`, `services()`, `domains()` (DNS, search), `email()`, `hosting()`,
+  `lxc()`, `kvm()` and `billing()`.
+- **Every operation:** `$client->call($name, $params, $query, $body)` runs any operation by its name
+  or `operationId`; `Operations::byTag('billing')` lists them. The full list, with fields and scopes,
+  is in the [API reference](https://api.kmerhosting.com/docs).
+- **Files:** `$client->callRaw('billing.documents.pdf', ['documentId' => $id])->body` holds the
+  bytes as they came.
+- **Domain search:** `$client->domains()->search(['example.com', 'example.cm'])` is public, needs no
+  key, and takes up to 20 domains, 20 searches a minute per IP.
 
-```php
-$results = $client->domains()->search(['example.com', 'example.cm'])['results'];
+## Orders and recharges
+
+- **Purchases:** anything paid from the account credit needs the `orders:write` scope, used only from
+  the key's allowed IPv4 addresses. `Operations::find($name)->spendsCredit()` tells them apart.
+- **Pending orders:** a Shared Hosting purchase or a domain registration or transfer made in the
+  Dashboard without enough credit waits 14 days. `billing()->orders()->all()` gives each one with its
+  payment link; `billing()->orders()->pay($token)` pays it from the credit.
+- **Recharges:** `billing()->recharges()->create(10, 'notchpay')` returns the payment link.
+  `retryOf: [$id]` retries failed recharges, `billing()->recharges()->abandon([$id])` drops them.
+
+## Errors and retries
+
+- **Errors:** `ApiException` carries `status`, `code` (such as `insufficient_scope` or
+  `insufficient_credit`), the message and `requestId`. A missing path parameter or required field
+  throws `InvalidArgumentException` before anything is sent.
+- **Retries:** `429`, `502`, `503` and `504` are retried 3 times with backoff, honoring
+  `Retry-After`; a change keeps the same idempotency key. `RateLimitException` adds `retryAfter`.
+  `maxAttempts: 1` turns retries off.
+- **Keys:** kept in memory only, never logged.
+
+## Development
+
+```bash
+php tests/ClientTest.php
+python3 -I scripts/sync-operations.py openapi/openapi.json src/operations.json
 ```
 
-## Retries and rate limits
-
-Requests that fail with `429`, `502`, `503` or `504` are retried automatically (3 attempts in total) with exponential backoff and jitter. `Retry-After` is honored, and a write keeps the **same** idempotency key on every attempt. When attempts run out on a 429 the client throws `RateLimitException` (a subclass of `ApiException`):
-
-```php
-use KmerHosting\ApiException;
-use KmerHosting\RateLimitException;
-
-try {
-    $client->services()->all();
-} catch (RateLimitException $e) {
-    echo "retry in {$e->retryAfter}s";
-} catch (ApiException $e) {
-    // other API errors
-}
-
-// Tune or disable: the 6th argument is the total number of attempts (1 disables retries).
-$client = new Client(null, 'https://api.kmerhosting.com', 30, null, 'https://api.kmerhosting.com', 5);
-```
-
-Use this package only from trusted server-side PHP code.
-
-Source: https://github.com/KmerHosting/php-sdk
-API documentation: https://api.kmerhosting.com/docs
+The second command regenerates the operation table from the OpenAPI copy; CI checks that it is up
+to date.
 
 ## License
 
-The KmerHosting PHP SDK is free software under the [Apache License 2.0](https://github.com/KmerHosting/php-sdk/blob/main/LICENSE).
+[Apache License 2.0](LICENSE). KmerHosting trademarks are not granted by the license.
