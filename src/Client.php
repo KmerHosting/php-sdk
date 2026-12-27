@@ -10,6 +10,8 @@ use RuntimeException;
 
 final class Client
 {
+    public const VERSION = '0.6.0';
+
     private string $apiKey;
     private string $baseUrl;
     private string $domainSearchUrl;
@@ -195,7 +197,7 @@ final class Client
     /** @param array<string, mixed>|null $body */
     private function send(string $method, string $path, ?array $body = null, ?string $idempotencyKey = null, ?string $baseUrl = null, bool $authenticated = true): RawResponse
     {
-        $headers = ['Accept: application/json'];
+        $headers = ['Accept: application/json', 'User-Agent: kmerhosting-php/' . self::VERSION];
         if ($authenticated) {
             $headers[] = "Authorization: Bearer {$this->apiKey}";
         }
@@ -213,11 +215,12 @@ final class Client
             if ($status >= 200 && $status < 300) {
                 return new RawResponse($status, $raw, $responseHeaders);
             }
-            if (in_array($status, [429, 502, 503, 504], true) && $attempt < $this->maxAttempts) {
+            $payload = $this->decode($raw);
+            if (in_array($status, [429, 502, 503, 504], true) && $attempt < $this->maxAttempts && $this->retryable($status, $payload, $responseHeaders)) {
                 ($this->sleep)($this->retryDelay($attempt, $this->retryAfter($responseHeaders)));
                 continue;
             }
-            throw $this->errorFor($status, $this->decode($raw), $responseHeaders);
+            throw $this->errorFor($status, $payload, $responseHeaders);
         }
     }
 
@@ -286,6 +289,27 @@ final class Client
         }
         $time = strtotime($value);
         return $time === false ? null : max(0.0, (float) ($time - time()));
+    }
+
+    /**
+     * A per-account operation quota (`operation_quota_exceeded`) is not retried, and neither is a
+     * 429 whose Retry-After is longer than `retryMaxDelay`: a sooner retry would be refused again.
+     *
+     * @param array<string, mixed> $payload
+     * @param array<string, string> $headers
+     */
+    private function retryable(int $status, array $payload, array $headers): bool
+    {
+        if ($status !== 429) {
+            return true;
+        }
+        $error = $payload['error'] ?? null;
+        $code = is_array($error) ? ($error['code'] ?? null) : $error;
+        if ($code === RateLimitException::OPERATION_QUOTA_EXCEEDED) {
+            return false;
+        }
+        $retryAfter = $this->retryAfter($headers);
+        return $retryAfter === null || $retryAfter <= $this->retryMaxDelay;
     }
 
     private function retryDelay(int $attempt, ?float $retryAfter): float
@@ -565,6 +589,12 @@ final class LxcResource extends Resource
     public function setBillingPeriod(string $serviceId, int $billingMonths, ?string $idempotencyKey = null): array
     {
         return $this->client->mutate('PUT', '/v1/lxc/instances/' . $this->id($serviceId) . '/billing-period', ['billingMonths' => $billingMonths], $idempotencyKey);
+    }
+
+    /** @return array<string, mixed> Last saved usage of each VPS of the account: processor, memory, disk and traffic. */
+    public function usage(): array
+    {
+        return $this->client->call('lxc.usage');
     }
 }
 
