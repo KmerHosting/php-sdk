@@ -7,7 +7,7 @@
 
 # KmerHosting PHP SDK
 
-**Every operation of the KmerHosting API, from PHP.**
+**Manage your KmerHosting services from PHP.**
 
 [![CI](https://github.com/KmerHosting/php-sdk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/KmerHosting/php-sdk/actions/workflows/ci.yml)
 [![Packagist](https://img.shields.io/packagist/v/kmerhosting/sdk.svg?logo=packagist&logoColor=white)](https://packagist.org/packages/kmerhosting/sdk)
@@ -20,10 +20,9 @@
 
 ---
 
-The official PHP client for the [KmerHosting API](https://api.kmerhosting.com/docs). Everything a
-customer can do in the KmerHosting Dashboard for their own account: account, support, billing,
-credit recharges and pending orders, Domains, Email Hosting, Shared Hosting, LXC and KVM servers,
-the partner, reseller and affiliate programs. Needs only `ext-curl` and `ext-json`.
+The official PHP client for the [KmerHosting API](https://api.kmerhosting.com/docs). Manage your
+KmerHosting services from PHP: domains, DNS, email, hosting, VPS, billing and support. Some actions
+stay in the Dashboard on purpose. Needs only `ext-curl` and `ext-json`.
 
 ## Install
 
@@ -47,10 +46,10 @@ $instance = $client->call('lxc.instances.read', ['serviceId' => '8c1f0d4e-...'])
 ```
 
 - **Typed methods:** `account()`, `services()`, `domains()` (DNS, search), `email()`, `hosting()`,
-  `lxc()`, `kvm()` and `billing()`.
-- **Every operation:** `$client->call($name, $params, $query, $body)` runs any operation by its name
-  or `operationId`; `Operations::byTag('billing')` lists them. The full list, with fields and scopes,
-  is in the [API reference](https://api.kmerhosting.com/docs).
+  `lxc()` (with `usage()` for every VPS), `kvm()` and `billing()`.
+- **Every operation:** `$client->call($name, $params, $query, $body)` runs any of the 231 operations
+  by its name or `operationId`; `Operations::byTag('billing')` lists them. The full list, with fields
+  and scopes, is in the [API reference](https://api.kmerhosting.com/docs).
 - **Files:** `$client->callRaw('billing.documents.pdf', ['documentId' => $id])->body` holds the
   bytes as they came.
 - **Domain search:** `$client->domains()->search(['example.com', 'example.cm'])` is public, needs no
@@ -66,15 +65,28 @@ $instance = $client->call('lxc.instances.read', ['serviceId' => '8c1f0d4e-...'])
 - **Recharges:** `billing()->recharges()->create(10, 'notchpay')` returns the payment link.
   `retryOf: [$id]` retries failed recharges, `billing()->recharges()->abandon([$id])` drops them.
 
+## Limits
+
+- **Dashboard only:** account security (password, two-step sign-in, sessions, API keys, account
+  deletion), free plans, refund requests, payouts, referrals and partner agreements are not in the
+  API.
+- **Free plans:** ordering a free plan answers `403` with the code `free_plan_dashboard_only`
+  (`ApiException::FREE_PLAN_DASHBOARD_ONLY`). Free hosting and a Free VPS can be read, not changed.
+- **Quotas:** some operations are capped per account. Past the cap the API answers `429` with the
+  code `operation_quota_exceeded`: `RateLimitException::quotaExceeded()` is true and `retryAfter`
+  gives the seconds until the quota resets. The SDK does not retry it.
+
 ## Errors and retries
 
 - **Errors:** `ApiException` carries `status`, `code` (such as `insufficient_scope` or
   `insufficient_credit`), the message and `requestId`. A missing path parameter or required field
   throws `InvalidArgumentException` before anything is sent.
 - **Retries:** `429`, `502`, `503` and `504` are retried 3 times with backoff, honoring
-  `Retry-After`; a change keeps the same idempotency key. `RateLimitException` adds `retryAfter`.
-  `maxAttempts: 1` turns retries off.
-- **Keys:** kept in memory only, never logged.
+  `Retry-After`; a change keeps the same idempotency key. A `429` whose `Retry-After` is longer than
+  `retryMaxDelay` (60 seconds), or an operation quota, is not retried. `RateLimitException` adds
+  `retryAfter`. `maxAttempts: 1` turns retries off.
+- **Keys:** kept in memory only, never logged. Requests send `User-Agent: kmerhosting-php/0.6.0`
+  (`Client::VERSION`).
 
 ## Development
 

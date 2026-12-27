@@ -53,6 +53,7 @@ $calls = [
     ['lxc.terminal', 'POST', "/v1/lxc/instances/{$id}/terminal-ticket", static fn () => $client->lxc()->createTerminalTicket($id, 'lxc-terminal-1'), []],
     ['lxc.auto-renew', 'PUT', "/v1/lxc/instances/{$id}/auto-renew", static fn () => $client->lxc()->setAutoRenew($id, true, 'lxc-auto-renew-1'), ['enabled' => true]],
     ['lxc.billing-period', 'PUT', "/v1/lxc/instances/{$id}/billing-period", static fn () => $client->lxc()->setBillingPeriod($id, 3, 'lxc-billing-1'), ['billingMonths' => 3]],
+    ['lxc.usage', 'GET', '/v1/lxc/usage', static fn () => $client->lxc()->usage(), null],
     ['kvm.password', 'POST', "/v1/kvm/instances/{$id}/password", static fn () => $client->kvm()->resetPassword($id, 'Safe-password-123', 'kvm-password-1'), ['password' => 'Safe-password-123']],
     ['kvm.renew', 'POST', "/v1/kvm/instances/{$id}/renew", static fn () => $client->kvm()->renew($id, 3, 'kvm-renew-service-1'), ['billingMonths' => 3]],
     ['kvm.cancel', 'POST', "/v1/kvm/instances/{$id}/cancel", static fn () => $client->kvm()->cancel($id, 'kvm-cancel-1'), []],
@@ -77,7 +78,7 @@ $calls = [
 foreach ($calls as [$name, $method, $path, $invoke, $expectedBody]) {
     $invoke();
     $request = $requests[array_key_last($requests)];
-    if ($request['method'] !== $method || $request['path'] !== $path || !in_array("Authorization: Bearer kh_live_test", $request['headers'], true)) {
+    if ($request['method'] !== $method || $request['path'] !== $path || !in_array("Authorization: Bearer kh_live_test", $request['headers'], true) || !in_array('User-Agent: kmerhosting-php/' . Client::VERSION, $request['headers'], true)) {
         throw new RuntimeException("Contract mismatch for {$name}");
     }
     if ($method === 'GET' && $request['idempotencyKey'] !== null) {
@@ -91,8 +92,11 @@ foreach ($calls as [$name, $method, $path, $invoke, $expectedBody]) {
     }
 }
 
-if (count($requests) !== 48) {
-    throw new RuntimeException('Expected 48 SDK operations to be tested');
+if (count($requests) !== 49) {
+    throw new RuntimeException('Expected 49 SDK operations to be tested');
+}
+if (Client::VERSION !== '0.6.0') {
+    throw new RuntimeException('Unexpected SDK version');
 }
 
 $errorClient = new Client('kh_live_test', 'https://example.test', 30, static fn (): array => [
@@ -164,6 +168,44 @@ try {
 } catch (RateLimitException $error) {
     if (count($attempts) !== 3 || $error->retryAfter !== 7.0 || $error->limit !== 60 || $error->status !== 429 || !($error instanceof ApiException)) {
         throw new RuntimeException('RateLimitException contract mismatch');
+    }
+}
+
+// A per-account operation quota is not retried; neither is a Retry-After past retryMaxDelay.
+foreach ([
+    ['code' => 'operation_quota_exceeded', 'retryAfter' => '3600', 'quota' => true],
+    ['code' => 'rate_limit_exceeded', 'retryAfter' => '120', 'quota' => false],
+] as $case) {
+    $attempts = [];
+    $quotaClient = new Client('kh_live_test', 'https://example.test', 30, static function () use (&$attempts, $case): array {
+        $attempts[] = 1;
+        return ['status' => 429, 'headers' => ['Retry-After' => $case['retryAfter']], 'body' => ['error' => ['code' => $case['code'], 'message' => 'later']]];
+    }, 'https://domain.example.test', 3, static function (float $seconds): void {
+        throw new RuntimeException('Must not wait before refusing');
+    });
+    try {
+        $quotaClient->call('billing.orders.pay', [], [], ['token' => 't']);
+        throw new RuntimeException('Expected RateLimitException');
+    } catch (RateLimitException $error) {
+        if (count($attempts) !== 1 || $error->apiCode !== $case['code'] || $error->quotaExceeded() !== $case['quota'] || $error->retryAfter !== (float) $case['retryAfter']) {
+            throw new RuntimeException("Quota handling mismatch for {$case['code']}");
+        }
+    }
+}
+
+// Free plans stay in the Dashboard: a structured 403.
+$freeClient = new Client('kh_live_test', 'https://example.test', 30, static fn (): array => [
+    'status' => 403,
+    'body' => ['error' => ['code' => 'free_plan_dashboard_only', 'message' => 'Free plans are managed in the Dashboard.']],
+]);
+try {
+    $freeClient->lxc()->setAutoRenew($id, true);
+    throw new RuntimeException('Expected ApiException');
+} catch (RateLimitException) {
+    throw new RuntimeException('A 403 is not a rate limit');
+} catch (ApiException $error) {
+    if ($error->status !== 403 || $error->apiCode !== ApiException::FREE_PLAN_DASHBOARD_ONLY) {
+        throw new RuntimeException('free_plan_dashboard_only was not preserved');
     }
 }
 
@@ -239,8 +281,19 @@ sort($inTable);
 if ($inSpec !== $inTable) {
     throw new RuntimeException('The operation table does not match openapi/openapi.json');
 }
+if (count($inTable) !== 231) {
+    throw new RuntimeException('Expected 231 operations, got ' . count($inTable));
+}
+foreach (['referral.attach', 'support.tickets.rate', 'billing.refunds.create', 'partner.activate', 'affiliate.payouts.request'] as $removed) {
+    if (Operations::find($removed) !== null) {
+        throw new RuntimeException("{$removed} is no longer an API operation");
+    }
+}
+if (in_array('free', array_column(Operations::find('lxc.domains.create')->fields, 'name'), true) || Operations::find('lxc.usage')?->path !== '/v1/lxc/usage') {
+    throw new RuntimeException('LXC operations mismatch');
+}
 if (!Operations::find('billing.orders.pay')->spendsCredit() || Operations::find('billing.recharges.create')->spendsCredit() || !in_array('billing.orders.list', array_map(static fn ($op) => $op->name, Operations::byTag('billing')), true)) {
     throw new RuntimeException('Operation lookups mismatch');
 }
 
-echo "PHP SDK contract tests passed (48 typed methods, call(), " . count($inTable) . " operations, domain search)\n";
+echo "PHP SDK contract tests passed (49 typed methods, call(), " . count($inTable) . " operations, domain search)\n";
